@@ -7,6 +7,7 @@ import { createUISlice } from './slices/uiSlice';
 import { createLayoutSlice } from './slices/layoutSlice';
 import { createExecutionSlice } from './slices/executionSlice';
 import { createGraphSlice } from './slices/graphSlice';
+import { createExplorerSlice } from './slices/explorerSlice';
 import { prewarmPythonRuntime, subscribeRuntimeStatus } from '../runtime/pythonRuntime';
 import { isImageValue } from './nodeUtils';
 
@@ -26,6 +27,7 @@ export const useStore = create<RFState>()((...a) => ({
   ...createLayoutSlice(historyController)(...a),
   ...createExecutionSlice(...a),
   ...createHistorySlice(historyController)(...a),
+  ...createExplorerSlice(...a),
 }));
 
 // Sync worker runtime status into the store and schedule idle Pyodide pre-warm in browser sessions

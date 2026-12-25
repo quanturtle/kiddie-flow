@@ -6,6 +6,14 @@ import {
   OnEdgesChange,
   OnConnect,
 } from 'reactflow';
+import type {
+  GraphDocument,
+  GraphLensSpec,
+  GraphPatch,
+  InspectorTab,
+} from '../graph/types';
+import type { GraphIndex, ProjectedEdge, ProjectedGraph, ProjectedNode } from '../graph/graphIndex';
+import type { SwimlaneInfo } from '../graph/layout';
 
 export type NodeType =
   | 'text'
@@ -112,4 +120,43 @@ export type RFState = {
   exportFlow: () => Promise<SerializedFlow>;
   importFlow: (flow: SerializedFlow) => void;
   resetDemo: () => void;
+
+  // Explorer mode state & actions
+  appMode: 'playground' | 'explorer';
+  graphDocument: GraphDocument | null;
+  graphIndex: GraphIndex | null;
+  lens: GraphLensSpec;
+  projectedGraph: ProjectedGraph | null;
+  explorerNodes: Node<ProjectedNode>[];
+  explorerEdges: Edge<ProjectedEdge>[];
+  swimlanes: SwimlaneInfo[];
+  inspectedNodeId: string | null;
+  inspectedEdgeId: string | null;
+  inspectedTab: InspectorTab;
+  activeTraceId: string | null;
+  activeStoryId: string | null;
+  activeStoryStepIndex: number;
+  tracedColumn: { nodeId: string; column: string } | null;
+  bridgeStatus: 'disconnected' | 'connected' | 'offline';
+  cameraFocusRequest: { nodeIds: string[]; seq: number } | null;
+
+  setAppMode: (mode: 'playground' | 'explorer') => void;
+  loadGraphDocument: (doc: GraphDocument, options?: { switchToExplorer?: boolean }) => void;
+  applyGraphPatchToStore: (patch: GraphPatch) => void;
+  updateLens: (partial: Partial<GraphLensSpec>) => void;
+  resetLens: () => void;
+  focusNodeLineage: (nodeId: string, hops?: { up?: number; down?: number }) => void;
+  setPathBetween: (fromId: string, toId: string) => void;
+  toggleGroupExpanded: (groupOrLayerId: string) => void;
+  expandStub: (stubId: string) => void;
+  setInspectedNode: (nodeId: string | null) => void;
+  setInspectedEdge: (edgeId: string | null) => void;
+  setInspectedTab: (tab: InspectorTab) => void;
+  setActiveTrace: (traceId: string | null) => void;
+  setActiveStory: (storyId: string | null, stepIndex?: number) => void;
+  goToStoryStep: (stepIndex: number) => void;
+  setTracedColumn: (traced: { nodeId: string; column: string } | null) => void;
+  setBridgeStatus: (status: 'disconnected' | 'connected' | 'offline') => void;
+  loadDemoExplorerGraph: () => void;
+  openSampleInPlayground: (nodeId: string) => void;
 };

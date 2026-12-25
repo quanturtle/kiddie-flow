@@ -18,6 +18,8 @@ import { FlowNode } from './components/FlowNode';
 import { Sidebar } from './components/Sidebar';
 import { AddNodeMenu } from './components/AddNodeMenu';
 import { TopToolbar } from './components/TopToolbar';
+import { ExplorerCanvas } from './components/explorer/ExplorerCanvas';
+import { startAgentBridge, pushSelectionToBridge } from './runtime/agentBridgeClient';
 import { useStore, NodeData } from './store/flowStore';
 import { nodeSpecs } from './registry/nodeSpecs';
 import { CANVAS_BG, CANVAS_DOT, SOFT_SHADOW } from './theme/nodeTheme';
@@ -127,6 +129,7 @@ function Flow() {
         nodeTypes={nodeTypes}
         defaultViewport={defaultViewport}
         defaultEdgeOptions={defaultEdgeOptions}
+        onlyRenderVisibleElements
         fitView
       >
         <Background variant={BackgroundVariant.Dots} gap={20} size={2} color={CANVAS_DOT} />
@@ -186,9 +189,35 @@ function Flow() {
 }
 
 function App() {
+  const appMode = useStore(state => state.appMode);
+
+  useEffect(() => {
+    const stopBridge = startAgentBridge();
+    const unsub = useStore.subscribe(state => {
+      pushSelectionToBridge({
+        appMode: state.appMode,
+        graphTitle: state.graphDocument?.meta.title,
+        selectedNodeId: state.appMode === 'explorer' ? state.inspectedNodeId : state.selectedNode,
+        selectedEdgeId: state.appMode === 'explorer' ? state.inspectedEdgeId : null,
+        inspectedTab: state.inspectedTab,
+        tracedColumn: state.tracedColumn,
+        activeTraceId: state.activeTraceId,
+        activeStoryId: state.activeStoryId,
+        activeStoryStepIndex: state.activeStoryStepIndex,
+        lens: state.lens,
+        visibleNodeCount: state.projectedGraph?.visibleNodes ?? state.nodes.length,
+        totalNodeCount: state.projectedGraph?.totalNodes ?? state.nodes.length,
+      });
+    });
+    return () => {
+      unsub();
+      stopBridge();
+    };
+  }, []);
+
   return (
     <ReactFlowProvider>
-      <Flow />
+      {appMode === 'explorer' ? <ExplorerCanvas /> : <Flow />}
     </ReactFlowProvider>
   );
 }

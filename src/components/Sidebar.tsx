@@ -54,12 +54,12 @@ export function Sidebar() {
   };
 
   const handleInputsChange = (change: number) => {
-    const newValue = Math.max(behavior.minInputs, Math.min(5, node.data.inputs + change));
+    const newValue = Math.max(behavior.minInputs, Math.min(24, node.data.inputs + change));
     updateNodeConfig(selectedNode, { inputs: newValue });
   };
 
   const handleOutputsChange = (change: number) => {
-    const newValue = Math.max(behavior.minOutputs, Math.min(5, node.data.outputs + change));
+    const newValue = Math.max(behavior.minOutputs, Math.min(24, node.data.outputs + change));
     updateNodeConfig(selectedNode, { outputs: newValue });
   };
 
@@ -167,7 +167,7 @@ export function Sidebar() {
                     onClick={() => handleInputsChange(1)}
                     aria-label="Increase inputs"
                     className={stepperBtnClass}
-                    disabled={node.data.inputs >= 5}
+                    disabled={node.data.inputs >= 24}
                   >
                     <Plus className="w-4 h-4" />
                   </button>
@@ -214,7 +214,7 @@ export function Sidebar() {
                     onClick={() => handleOutputsChange(1)}
                     aria-label="Increase outputs"
                     className={stepperBtnClass}
-                    disabled={node.data.outputs >= 5}
+                    disabled={node.data.outputs >= 24}
                   >
                     <Plus className="w-4 h-4" />
                   </button>

@@ -1,8 +1,9 @@
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react-swc';
+import { agentBridgePlugin } from './server/agentBridgePlugin';
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), agentBridgePlugin()],
   worker: {
     format: 'es',
   },

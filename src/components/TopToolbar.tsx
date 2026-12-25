@@ -10,7 +10,8 @@ import {
   Loader2,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { useStore, SerializedFlow } from '../store/flowStore';
+import { useStore } from '../store/flowStore';
+import { parseGraphInput } from '../graph/parser';
 import { ACCENT, SOFT_SHADOW } from '../theme/nodeTheme';
 
 const btnBase = `p-2 bg-white border-2 border-black rounded-lg hover:bg-gray-100 transition-colors ${SOFT_SHADOW} disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-white inline-flex items-center justify-center gap-1.5 font-bold text-xs`;
@@ -28,6 +29,8 @@ export function TopToolbar() {
   const exportFlow = useStore(state => state.exportFlow);
   const importFlow = useStore(state => state.importFlow);
   const resetDemo = useStore(state => state.resetDemo);
+  const setAppMode = useStore(state => state.setAppMode);
+  const loadGraphDocument = useStore(state => state.loadGraphDocument);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -57,14 +60,19 @@ export function TopToolbar() {
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const parsed = JSON.parse(String(reader.result)) as SerializedFlow;
-        if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
-          throw new Error('Invalid flow format');
+        const res = parseGraphInput(String(reader.result));
+        if (!res.ok) {
+          throw new Error(res.errors[0] || 'Invalid flow format');
         }
-        importFlow(parsed);
-        toast.success(`Imported ${parsed.nodes.length} nodes`);
+        if (res.kind === 'kf-graph') {
+          loadGraphDocument(res.document, { switchToExplorer: true });
+          toast.success(`Loaded "${res.document.meta.title}" (${res.document.nodes.length} nodes)`);
+        } else {
+          importFlow(res.flow);
+          toast.success(`Imported ${res.flow.nodes.length} nodes`);
+        }
       } catch {
-        toast.error('Invalid Kiddie Flow JSON file');
+        toast.error('Invalid Kiddie Flow or kf-graph/v1 file');
       } finally {
         if (fileInputRef.current) fileInputRef.current.value = '';
       }
@@ -79,6 +87,23 @@ export function TopToolbar() {
 
   return (
     <div className="flex flex-wrap items-center gap-2">
+      <div className={`inline-flex border-2 border-black rounded-lg overflow-hidden ${SOFT_SHADOW} bg-white`}>
+        <button
+          type="button"
+          className={`px-2.5 py-2 text-xs font-extrabold ${ACCENT} border-r-2 border-black`}
+        >
+          Playground
+        </button>
+        <button
+          type="button"
+          onClick={() => setAppMode('explorer')}
+          title="Switch to Graph & Transformation Explorer"
+          className="px-2.5 py-2 text-xs font-bold hover:bg-gray-100"
+        >
+          Explorer
+        </button>
+      </div>
+
       {isFlowRunning ? (
         <button
           type="button"
@@ -150,7 +175,7 @@ export function TopToolbar() {
         <input
           ref={fileInputRef}
           type="file"
-          accept="application/json,.json"
+          accept=".json,.jsonl,.ndjson,application/json"
           onChange={handleImportChange}
           className="hidden"
         />

@@ -285,7 +285,7 @@ export const FlowNode = React.memo(function FlowNode({ id, data, selected }: Flo
   };
 
   const addInput = useCallback(() => {
-    if (data.inputs < 5) {
+    if (data.inputs < 24) {
       updateNodeConfig(id, {
         inputs: data.inputs + 1,
         showInputs: true,
