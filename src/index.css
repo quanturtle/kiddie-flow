@@ -1,3 +1,44 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* Classic Pop / Neobrutalist styling for ReactFlow Controls & MiniMap */
+.kf-controls {
+  border: 2px solid #000000 !important;
+  border-radius: 0.65rem !important;
+  overflow: hidden !important;
+  box-shadow: 3px 3px 0px 0px rgba(0, 0, 0, 1) !important;
+  background: #ffffff !important;
+}
+
+.kf-controls .react-flow__controls-button {
+  background: #ffffff !important;
+  border-bottom: 2px solid #000000 !important;
+  color: #000000 !important;
+  width: 30px !important;
+  height: 30px !important;
+}
+
+.kf-controls .react-flow__controls-button:last-child {
+  border-bottom: none !important;
+}
+
+.kf-controls .react-flow__controls-button:hover {
+  background: #bef264 !important;
+}
+
+.kf-controls .react-flow__controls-button svg {
+  fill: #000000 !important;
+  max-width: 14px !important;
+  max-height: 14px !important;
+}
+
+.kf-minimap {
+  border: 2px solid #000000 !important;
+  border-radius: 0.75rem !important;
+  overflow: hidden !important;
+  box-shadow: 3px 3px 0px 0px rgba(0, 0, 0, 1) !important;
+  background-color: #ffffff !important;
+  width: 180px !important;
+  height: 120px !important;
+}

@@ -1,8 +1,7 @@
 import { isImageValue } from '../../store/nodeUtils';
 import { NodeBodyProps } from './types';
 
-// source is the editable root: an uploaded image is previewed, otherwise its text is editable
-export function SourceBody({ localText, onTextChange }: NodeBodyProps) {
+export function SourceBody({ localText, onTextChange, onTextBlur }: NodeBodyProps) {
   return (
     <div className="w-full flex-1 min-h-0 flex flex-col">
       <div className="shrink-0 text-xs font-bold mb-2 uppercase text-gray-600">
@@ -18,7 +17,8 @@ export function SourceBody({ localText, onTextChange }: NodeBodyProps) {
         <textarea
           value={localText}
           onChange={onTextChange}
-          className="w-full flex-1 min-h-0 p-2 border-2 border-black rounded-lg resize-none focus:outline-none bg-white shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]"
+          onBlur={onTextBlur}
+          className="nodrag nowheel w-full flex-1 min-h-0 p-2 border-2 border-black rounded-lg resize-none focus:outline-none bg-white shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]"
           rows={8}
           placeholder="Enter your source text here..."
         />

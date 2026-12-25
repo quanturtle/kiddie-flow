@@ -1,138 +1,527 @@
-// Adapter around Pyodide (CPython compiled to WebAssembly). This is the single
-// seam where the app touches a real Python interpreter — everything else stays pure.
-// Pyodide is loaded lazily from the CDN on first run so the initial bundle stays small.
+// Parallel Pyodide Web Worker pool with:
+// - Idle pre-warming via requestIdleCallback (plus Pillow pre-fetch when image -> python edges exist)
+// - Worker object-reference affinity (zero-copy in-memory handoff across sequential chains)
+// - Concurrent execution across 2–4 workers for branching DAGs
+// - Content-addressed memoization cache (0ms cache hits when code & inputs are unchanged)
+// - Per-execution timeout, instant Abort / Restart Runtime, and live status callbacks
 
-const PYODIDE_VERSION = '0.27.7';
-const PYODIDE_BASE = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
+import { RuntimeStatus } from '../store/types';
+import { hashString, isImageValue } from '../store/nodeUtils';
+import {
+  decodeImageToRawPixels,
+  getRefTokenForBlobUrl,
+  getWorkerRefMeta,
+  invalidateWorkerRefs,
+  registerWorkerObjectRef,
+  registerWorkerRgbaImage,
+} from './assetRegistry';
+import type {
+  AncestorModuleSpec,
+  WorkerExecResponse,
+  WorkerRequest,
+  WorkerStatusMessage,
+  WorkerWireArg,
+} from './pythonWorker';
+
+export type PythonInputSpec =
+  | { kind: 'ref'; refToken: string; fallbackText: string }
+  | { kind: 'value'; value: string };
+
+export type PythonNodeExecRequest = {
+  nodeId: string;
+  code: string;
+  functionName: string;
+  ancestors: Array<{ id: string; code: string }>;
+  inputs: PythonInputSpec[];
+  signature: string;
+  timeoutMs?: number;
+};
 
 export type PythonRunResult =
-  | { ok: true; output: string }
-  | { ok: false; error: string; output: string };
+  | { ok: true; output: string; outputRef?: string; cached?: boolean }
+  | { ok: false; error: string; output: string; aborted?: boolean };
 
-// available in every node without importing; upstream nodes prepend their own definitions
-const RUNTIME_PRELUDE = 'from dataclasses import dataclass, field\n';
+type StatusListener = (status: RuntimeStatus, message: string | null) => void;
 
-// Pyodide ships no bundled types here; the surface we use is narrow.
-type PyNamespace = { get: (key: string) => unknown; destroy: () => void };
-type Pyodide = {
-  runPython: (code: string, options?: { globals?: PyNamespace }) => unknown;
-  toPy: (value: unknown) => PyNamespace;
-  setStdout: (options: { batched: (text: string) => void }) => void;
-  setStderr: (options: { batched: (text: string) => void }) => void;
-  loadPackage: (names: string | string[]) => Promise<unknown>;
-  loadPackagesFromImports: (code: string) => Promise<unknown>;
+type PendingCall = {
+  resolve: (res: WorkerExecResponse) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 };
 
-// user code defines a function named after the node; call it with the node's inputs.
-// values move between nodes as python literals: tuples/numbers round-trip directly, and a
-// node can move a richer type by defining a @dataclass above its function (repr() out here,
-// reconstructed by eval() in the receiving node where the same dataclass is defined).
-// images are the exception: they travel the wire as data-URI strings but a node works with a
-// PIL Image directly — an incoming data URI opens into an Image, and a returned Image is
-// re-encoded to a PNG data URI, so node code stays a plain transform with no base64 plumbing.
-const CALL_EPILOGUE = `
-def __kf_decode(__s):
-    if isinstance(__s, str) and __s.startswith("data:image"):
-        import base64, io
-        from PIL import Image
-        return Image.open(io.BytesIO(base64.b64decode(__s.split(",", 1)[1])))
-    try:
-        return eval(__s, globals())
-    except Exception:
-        return __s
+type PoolWorker = {
+  id: number;
+  worker: Worker;
+  ready: boolean;
+  busy: boolean;
+  bootPromise: Promise<void> | null;
+  pending: Map<number, PendingCall>;
+};
 
-try:
-    from PIL.Image import Image as __kf_Image
-except Exception:
-    __kf_Image = ()
+const MAX_POOL_SIZE =
+  typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+    ? Math.min(4, Math.max(2, Math.floor(navigator.hardwareConcurrency / 2)))
+    : 2;
 
-def __kf_encode(__r):
-    if __r is None:
-        return ""
-    if isinstance(__r, __kf_Image):
-        import base64, io
-        __buf = io.BytesIO()
-        __r.save(__buf, format="PNG")
-        return "data:image/png;base64," + base64.b64encode(__buf.getvalue()).decode()
-    return __r if isinstance(__r, str) else repr(__r)
+const DEFAULT_EXEC_TIMEOUT_MS = 45_000;
 
-__kf_target = globals().get(__kf_name)
-if __kf_target is None:
-    __kf_fns = [v for k, v in globals().items()
-                if callable(v) and not isinstance(v, type) and not k.startswith("__")]
-    __kf_target = __kf_fns[-1] if __kf_fns else None
-if __kf_target is None:
-    raise NameError("define a function named '" + __kf_name + "'")
+let nextRequestId = 1;
+let nextRefSeq = 1;
+let currentStatus: RuntimeStatus = 'idle';
+let currentMessage: string | null = null;
+const statusListeners = new Set<StatusListener>();
+const pool: Array<PoolWorker | null> = [];
 
-__kf_ret = __kf_target(*[__kf_decode(__a) for __a in __kf_args])
-__kf_output = __kf_encode(__kf_ret)
-`;
+// Content-addressed memoization cache keyed by computePythonNodeSignature
+type MemoEntry = {
+  output: string;
+  outputRef?: string;
+};
+const memoCache = new Map<string, MemoEntry>();
 
-let pyodidePromise: Promise<Pyodide> | null = null;
+const emitStatus = (status: RuntimeStatus, message: string | null) => {
+  currentStatus = status;
+  currentMessage = message;
+  statusListeners.forEach(fn => fn(status, message));
+};
 
-const injectScript = (src: string): Promise<void> => {
-  return new Promise((resolve, reject) => {
-    const existing = document.querySelector(`script[src="${src}"]`);
-    if (existing) {
-      resolve();
+export const subscribeRuntimeStatus = (listener: StatusListener): (() => void) => {
+  statusListeners.add(listener);
+  listener(currentStatus, currentMessage);
+  return () => {
+    statusListeners.delete(listener);
+  };
+};
+
+export const isPyodideLoaded = (): boolean => currentStatus === 'ready';
+
+const spawnPoolWorker = (slotId: number): PoolWorker => {
+  const worker = new Worker(new URL('./pythonWorker.ts', import.meta.url), {
+    type: 'module',
+  });
+
+  const pw: PoolWorker = {
+    id: slotId,
+    worker,
+    ready: false,
+    busy: false,
+    bootPromise: null,
+    pending: new Map(),
+  };
+
+  worker.onmessage = (event: MessageEvent<WorkerExecResponse | WorkerStatusMessage>) => {
+    const msg = event.data;
+    if (msg.type === 'status') {
+      if (currentStatus !== 'ready') {
+        emitStatus(
+          currentStatus === 'warming' ? 'warming' : 'loading',
+          `${msg.detail} (first run only)`
+        );
+      }
       return;
     }
-    const script = document.createElement('script');
-    script.src = src;
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error(`Failed to load ${src}`));
-    document.head.appendChild(script);
+    if (msg.type === 'ready') {
+      pw.ready = true;
+      emitStatus('ready', null);
+      return;
+    }
+    if (msg.type === 'initError') {
+      pw.ready = false;
+      pw.bootPromise = null;
+      emitStatus('error', msg.error);
+      return;
+    }
+    if (msg.type === 'execResult') {
+      const call = pw.pending.get(msg.requestId);
+      if (call) {
+        clearTimeout(call.timer);
+        pw.pending.delete(msg.requestId);
+        call.resolve(msg);
+      }
+    }
+  };
+
+  worker.onerror = event => {
+    const err = new Error(event.message || 'Python Web Worker crashed');
+    pw.ready = false;
+    pw.bootPromise = null;
+    pw.pending.forEach(call => {
+      clearTimeout(call.timer);
+      call.reject(err);
+    });
+    pw.pending.clear();
+    emitStatus('error', err.message);
+  };
+
+  pool[slotId] = pw;
+  return pw;
+};
+
+const ensureWorkerReady = (
+  pw: PoolWorker,
+  preloadPillow: boolean,
+  isBackgroundWarm = false
+): Promise<void> => {
+  if (pw.ready && !preloadPillow) return Promise.resolve();
+  if (!pw.bootPromise) {
+    if (currentStatus === 'idle' || currentStatus === 'error') {
+      emitStatus(
+        isBackgroundWarm ? 'warming' : 'loading',
+        isBackgroundWarm
+          ? 'Pre-warming Python runtime in background…'
+          : 'Loading Python runtime & packages (first run only)…'
+      );
+    }
+    pw.bootPromise = new Promise<void>((resolve, reject) => {
+      const onMsg = (event: MessageEvent<WorkerExecResponse | WorkerStatusMessage>) => {
+        const msg = event.data;
+        if (msg.type === 'ready') {
+          pw.worker.removeEventListener('message', onMsg);
+          pw.ready = true;
+          emitStatus('ready', null);
+          resolve();
+        } else if (msg.type === 'initError') {
+          pw.worker.removeEventListener('message', onMsg);
+          pw.bootPromise = null;
+          reject(new Error(msg.error));
+        }
+      };
+      pw.worker.addEventListener('message', onMsg);
+      const initReq: WorkerRequest = { type: 'init', preloadPillow };
+      pw.worker.postMessage(initReq);
+    });
+  } else if (!isBackgroundWarm && currentStatus === 'warming') {
+    emitStatus('loading', 'Loading Python runtime & packages (first run only)…');
+  }
+  return pw.bootPromise;
+};
+
+// Schedule an idle pre-warm of Worker 0 (and Pillow if the graph contains image -> python paths)
+let prewarmScheduled = false;
+export const prewarmPythonRuntime = (preloadPillow = false): void => {
+  if (typeof window === 'undefined') return;
+  if (prewarmScheduled && !preloadPillow) return;
+  prewarmScheduled = true;
+
+  const start = () => {
+    try {
+      const pw = pool[0] ?? spawnPoolWorker(0);
+      if (pw.ready && preloadPillow) {
+        pw.bootPromise = null;
+      }
+      void ensureWorkerReady(pw, preloadPillow, true).catch(() => {
+        // Silent during background pre-warm; explicit run will surface any network error
+      });
+    } catch {
+      // Workers unavailable in non-browser unit test environments
+    }
+  };
+
+  const ric = (
+    window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+    }
+  ).requestIdleCallback;
+
+  if (typeof ric === 'function') {
+    ric(start, { timeout: 1500 });
+  } else {
+    setTimeout(start, 400);
+  }
+};
+
+// Wait queue for when all MAX_POOL_SIZE workers are busy simultaneously
+const idleWaiters: Array<() => void> = [];
+
+const acquireWorker = async (preferredWorkerId?: number): Promise<PoolWorker> => {
+  // 1. Prefer the exact idle worker already holding upstream in-memory Python objects (zero-copy affinity!)
+  if (preferredWorkerId !== undefined) {
+    const preferred = pool[preferredWorkerId];
+    if (preferred && !preferred.busy) {
+      preferred.busy = true;
+      return preferred;
+    }
+  }
+
+  // 2. Any already-booted idle worker
+  for (let i = 0; i < MAX_POOL_SIZE; i++) {
+    const pw = pool[i];
+    if (pw && pw.ready && !pw.busy) {
+      pw.busy = true;
+      return pw;
+    }
+  }
+
+  // 3. Any idle worker slot (existing or freshly spawned for parallel DAG branches)
+  for (let i = 0; i < MAX_POOL_SIZE; i++) {
+    const pw = pool[i] ?? spawnPoolWorker(i);
+    if (!pw.busy) {
+      pw.busy = true;
+      return pw;
+    }
+  }
+
+  // 4. All workers busy — wait for the first one to release
+  await new Promise<void>(resolve => idleWaiters.push(resolve));
+  return acquireWorker(preferredWorkerId);
+};
+
+const releaseWorker = (pw: PoolWorker): void => {
+  pw.busy = false;
+  const next = idleWaiters.shift();
+  if (next) next();
+};
+
+const terminateSingleWorker = (slotId: number, reason: string): void => {
+  const pw = pool[slotId];
+  if (!pw) return;
+  pool[slotId] = null;
+  invalidateWorkerRefs(slotId);
+  const err = new Error(reason);
+  err.name = 'AbortError';
+  pw.pending.forEach(call => {
+    clearTimeout(call.timer);
+    call.reject(err);
   });
-};
-
-const bootPyodide = async (): Promise<Pyodide> => {
-  await injectScript(`${PYODIDE_BASE}pyodide.js`);
-  const loadPyodide = (globalThis as Record<string, unknown>).loadPyodide as (
-    options: { indexURL: string }
-  ) => Promise<Pyodide>;
-  return loadPyodide({ indexURL: PYODIDE_BASE });
-};
-
-export const isPyodideLoaded = (): boolean => pyodidePromise !== null;
-
-export const getPythonRuntime = (): Promise<Pyodide> => {
-  if (!pyodidePromise) {
-    pyodidePromise = bootPyodide();
-  }
-  return pyodidePromise;
-};
-
-export const runPython = async (
-  code: string,
-  functionName: string,
-  args: string[]
-): Promise<PythonRunResult> => {
-  const pyodide = await getPythonRuntime();
-
-  // capture anything the function prints, for debugging
-  const lines: string[] = [];
-  pyodide.setStdout({ batched: (text: string) => lines.push(text) });
-  pyodide.setStderr({ batched: (text: string) => lines.push(text) });
-
-  // pull in any bundled packages the code imports, plus Pillow whenever an image is passed in
-  // (the runtime opens the incoming data URI even when the node body no longer imports PIL)
-  const fullCode = RUNTIME_PRELUDE + code + '\n' + CALL_EPILOGUE;
-  await pyodide.loadPackagesFromImports(code);
-  if (args.some(arg => arg.startsWith('data:image'))) {
-    await pyodide.loadPackage('Pillow');
-  }
-
-  // run in a fresh namespace so nodes never leak state into one another
-  const namespace = pyodide.toPy({ __kf_args: args, __kf_name: functionName });
+  pw.pending.clear();
   try {
-    pyodide.runPython(fullCode, { globals: namespace });
-    const returned = String(namespace.get('__kf_output') ?? '');
-    const printed = lines.join('\n');
-    return { ok: true, output: returned || printed };
+    pw.worker.terminate();
+  } catch {
+    // ignore
+  }
+};
+
+export const abortPythonRuntime = (): void => {
+  for (let i = 0; i < pool.length; i++) {
+    if (pool[i]) {
+      terminateSingleWorker(i, 'Execution aborted by user');
+    }
+  }
+  while (idleWaiters.length > 0) {
+    const w = idleWaiters.shift();
+    if (w) w();
+  }
+  emitStatus('idle', null);
+  prewarmScheduled = false;
+  prewarmPythonRuntime(false);
+};
+
+export const clearPythonMemoCache = (): void => {
+  memoCache.clear();
+};
+
+const prepareWireArgsForWorker = async (
+  targetWorkerId: number,
+  inputs: PythonInputSpec[]
+): Promise<{ wireArgs: WorkerWireArg[]; transferables: Transferable[] }> => {
+  const wireArgs: WorkerWireArg[] = [];
+  const transferables: Transferable[] = [];
+
+  for (let i = 0; i < inputs.length; i++) {
+    const inp = inputs[i];
+
+    if (inp.kind === 'ref') {
+      const meta = getWorkerRefMeta(inp.refToken);
+      if (meta) {
+        if (meta.workerId === targetWorkerId) {
+          // Zero-copy hit on the same worker!
+          wireArgs.push({ kind: 'ref', refToken: meta.refToken });
+          continue;
+        }
+        // Cross-worker parallel fan-out: transfer raw RGBA pixels for images or pickle bytes for objects
+        if (meta.kind === 'image' && meta.blobUrl) {
+          const pixels = await decodeImageToRawPixels(meta.blobUrl);
+          const copy = new Uint8Array(pixels.data.byteLength);
+          copy.set(pixels.data);
+          wireArgs.push({
+            kind: 'rgba',
+            width: pixels.width,
+            height: pixels.height,
+            mode: pixels.mode,
+            buffer: copy.buffer,
+          });
+          transferables.push(copy.buffer);
+          continue;
+        }
+        if (meta.pickleBytes) {
+          const pCopy = new Uint8Array(meta.pickleBytes.byteLength);
+          pCopy.set(meta.pickleBytes);
+          wireArgs.push({
+            kind: 'ref',
+            refToken: meta.refToken,
+            pickleBuffer: pCopy.buffer,
+          });
+          transferables.push(pCopy.buffer);
+          continue;
+        }
+      }
+      // Fallback if worker was restarted since upstream ran
+      wireArgs.push({ kind: 'text', value: inp.fallbackText });
+      continue;
+    }
+
+    // Value input: check if it's an image URL/Blob/DataURI
+    if (isImageValue(inp.value)) {
+      const existingRefToken = getRefTokenForBlobUrl(inp.value);
+      const existingMeta = getWorkerRefMeta(existingRefToken);
+      if (existingMeta && existingMeta.workerId === targetWorkerId) {
+        wireArgs.push({ kind: 'ref', refToken: existingMeta.refToken });
+        continue;
+      }
+
+      const pixels = await decodeImageToRawPixels(inp.value);
+      const copy = new Uint8Array(pixels.data.byteLength);
+      copy.set(pixels.data);
+      wireArgs.push({
+        kind: 'rgba',
+        width: pixels.width,
+        height: pixels.height,
+        mode: pixels.mode,
+        buffer: copy.buffer,
+      });
+      transferables.push(copy.buffer);
+      continue;
+    }
+
+    wireArgs.push({ kind: 'text', value: inp.value });
+  }
+
+  return { wireArgs, transferables };
+};
+
+export const executePythonNode = async (
+  req: PythonNodeExecRequest
+): Promise<PythonRunResult> => {
+  // 1. Check content-addressed memoization cache first (0ms cache hit!)
+  const cached = memoCache.get(req.signature);
+  if (cached) {
+    const refStillValid = !cached.outputRef || Boolean(getWorkerRefMeta(cached.outputRef));
+    if (refStillValid) {
+      return {
+        ok: true,
+        output: cached.output,
+        outputRef: cached.outputRef,
+        cached: true,
+      };
+    }
+    memoCache.delete(req.signature);
+  }
+
+  // Determine preferred worker from upstream object references for zero-copy affinity
+  let preferredWorkerId: number | undefined;
+  for (let i = 0; i < req.inputs.length; i++) {
+    const inp = req.inputs[i];
+    if (inp.kind === 'ref') {
+      const meta = getWorkerRefMeta(inp.refToken);
+      if (meta) {
+        preferredWorkerId = meta.workerId;
+        break;
+      }
+    } else if (isImageValue(inp.value)) {
+      const tok = getRefTokenForBlobUrl(inp.value);
+      const meta = getWorkerRefMeta(tok);
+      if (meta) {
+        preferredWorkerId = meta.workerId;
+        break;
+      }
+    }
+  }
+
+  const pw = await acquireWorker(preferredWorkerId);
+  const timeoutMs = req.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
+
+  try {
+    const hasImageArg = req.inputs.some(
+      inp =>
+        (inp.kind === 'value' && isImageValue(inp.value)) ||
+        (inp.kind === 'ref' && getWorkerRefMeta(inp.refToken)?.kind === 'image')
+    );
+    await ensureWorkerReady(pw, hasImageArg, false);
+
+    const { wireArgs, transferables } = await prepareWireArgsForWorker(pw.id, req.inputs);
+    const requestId = nextRequestId++;
+    const resultRefToken = `kf://ref/${pw.id}:${nextRefSeq++}`;
+
+    const ancestorSpecs: AncestorModuleSpec[] = req.ancestors.map(a => ({
+      id: a.id,
+      codeHash: hashString(a.code),
+      code: a.code,
+    }));
+    const ancestorsHash = hashString(ancestorSpecs.map(a => a.codeHash).join('|'));
+    const codeHash = hashString(req.code);
+
+    const response = await new Promise<WorkerExecResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        terminateSingleWorker(
+          pw.id,
+          `Execution timed out after ${Math.round(timeoutMs / 1000)}s`
+        );
+        reject(new Error(`Execution timed out after ${Math.round(timeoutMs / 1000)}s`));
+      }, timeoutMs);
+
+      pw.pending.set(requestId, { resolve, reject, timer });
+      const execMsg: WorkerRequest = {
+        type: 'exec',
+        requestId,
+        nodeId: req.nodeId,
+        code: req.code,
+        codeHash,
+        functionName: req.functionName,
+        ancestorsHash,
+        ancestors: ancestorSpecs,
+        args: wireArgs,
+        resultRefToken,
+      };
+      pw.worker.postMessage(execMsg, transferables);
+    });
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        error: response.error,
+        output: response.printed,
+      };
+    }
+
+    let output = response.text || response.printed;
+    let outputRef: string | undefined;
+
+    if (
+      response.resultKind === 'image' &&
+      response.rgbaBuffer &&
+      response.imageWidth &&
+      response.imageHeight &&
+      response.refToken
+    ) {
+      const blobUrl = await registerWorkerRgbaImage(
+        response.rgbaBuffer,
+        response.imageWidth,
+        response.imageHeight,
+        pw.id,
+        response.refToken
+      );
+      output = blobUrl;
+      outputRef = response.refToken;
+    } else if (response.resultKind === 'object' && response.refToken) {
+      outputRef = response.refToken;
+      registerWorkerObjectRef({
+        refToken: response.refToken,
+        workerId: pw.id,
+        kind: 'object',
+        preview: response.text,
+        pickleBytes: response.pickleBuffer ? new Uint8Array(response.pickleBuffer) : undefined,
+      });
+    }
+
+    memoCache.set(req.signature, { output, outputRef });
+    return { ok: true, output, outputRef };
   } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
     const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, error: message, output: lines.join('\n') };
+    return { ok: false, error: message, output: '', aborted: isAbort };
   } finally {
-    namespace.destroy();
+    if (pool[pw.id] === pw) {
+      releaseWorker(pw);
+    }
   }
 };
